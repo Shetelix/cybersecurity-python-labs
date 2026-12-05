@@ -25,3 +25,4 @@ labs/lab03/data/*.db-*
 
 # Журнал запуску ЛР №4
 run_lab4_log.txt
+run_lab5_log.txt
