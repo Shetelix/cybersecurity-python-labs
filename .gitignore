@@ -5,6 +5,7 @@ venv/
 __pycache__/
 *.pyc
 .ruff_cache/
+.pytest_cache/
 # Файли з даними (можуть містити реальні хеші/логи)
 labs/lab01/data/users.csv
 labs/lab01/data/log.json
@@ -21,3 +22,6 @@ labs/lab03/data/*.sqlite3
 labs/lab03/data/*.sqlite3-*
 labs/lab03/data/*.db
 labs/lab03/data/*.db-*
+
+# Журнал запуску ЛР №4
+run_lab4_log.txt
