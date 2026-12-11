@@ -49,6 +49,30 @@ DGA_ENTROPY_THRESHOLD = 3.5
 MAX_LABEL_LEN = 63  # обмеження RFC 1035
 
 
+class DataFileError(Exception):
+    """Помилка роботи з файлом даних (читання журналу/списку, запис звіту).
+
+    Власний тип винятку відокремлює проблеми з файлами від помилок
+    у даних, тому run() може показати зрозуміле повідомлення й повернути
+    окремий код завершення.
+    """
+
+
+def file_error(path: Path, exc: OSError, purpose: str) -> DataFileError:
+    """Перетворити системну помилку вводу-виводу на DataFileError."""
+    if isinstance(exc, FileNotFoundError):
+        reason = "файл не знайдено"
+    elif isinstance(exc, IsADirectoryError) or path.is_dir():
+        # У Windows відкриття каталогу дає PermissionError, тому
+        # додатково перевіряємо, чи шлях не є каталогом.
+        reason = "вказано каталог, а не файл"
+    elif isinstance(exc, PermissionError):
+        reason = "немає прав доступу (або файл відкритий в іншій програмі)"
+    else:
+        reason = f"помилка вводу-виводу: {exc.strerror or exc}"
+    return DataFileError(f"{purpose} {path}: {reason}")
+
+
 @dataclass(frozen=True)
 class DnsRecord:
     """Один розібраний запис журналу DNS."""
@@ -90,13 +114,26 @@ def shannon_entropy(text: str) -> float:
 
 
 def load_blacklist(path: Path) -> set[str]:
-    """Прочитати чорний список доменів (порожні рядки та # пропускаються)."""
-    with path.open(encoding="utf-8") as file:
-        return {
-            line.strip().lower().rstrip(".")
-            for line in file
-            if line.strip() and not line.lstrip().startswith("#")
-        }
+    """Прочитати чорний список доменів (порожні рядки та # пропускаються).
+
+    Raises:
+        DataFileError: файл не відкривається або не в кодуванні UTF-8.
+
+    """
+    try:
+        with path.open(encoding="utf-8") as file:
+            return {
+                line.strip().lower().rstrip(".")
+                for line in file
+                if line.strip() and not line.lstrip().startswith("#")
+            }
+    except OSError as exc:
+        raise file_error(path, exc, "Чорний список") from exc
+    except UnicodeDecodeError as exc:
+        raise DataFileError(
+            f"Чорний список {path}: файл не в кодуванні UTF-8 "
+            f"(некоректний байт на позиції {exc.start})"
+        ) from exc
 
 
 def parse_row(line_no: int, row: dict[str, str]) -> DnsRecord:
@@ -125,21 +162,57 @@ def iter_records(path: Path, result: AnalysisResult) -> Iterator[DnsRecord]:
 
     Генератор читає файл порядково, тому великі журнали не завантажуються
     в пам'ять повністю.
+
+    Raises:
+        DataFileError: файл не відкривається, порожній, не в UTF-8
+            або пошкоджений як CSV.
+        ValueError: у заголовку бракує обов'язкових стовпців.
+
     """
-    with path.open(encoding="utf-8", newline="") as file:
+    try:
+        file = path.open(encoding="utf-8", newline="")
+    except OSError as exc:
+        raise file_error(path, exc, "Журнал DNS") from exc
+    # with гарантує закриття файлу навіть при винятку посеред читання.
+    with file:
         reader = csv.DictReader(file)
-        missing = set(REQUIRED_COLUMNS) - set(reader.fieldnames or ())
+        try:
+            fieldnames = reader.fieldnames
+        except UnicodeDecodeError as exc:
+            raise DataFileError(
+                f"Журнал DNS {path}: файл не в кодуванні UTF-8"
+            ) from exc
+        if not fieldnames:
+            raise DataFileError(f"Журнал DNS {path}: файл порожній")
+        missing = set(REQUIRED_COLUMNS) - set(fieldnames)
         if missing:
             raise ValueError(
                 f"у файлі бракує стовпців: {', '.join(sorted(missing))}"
             )
         # Рядок 1 — заголовок, тому записи нумеруються з 2.
-        for line_no, row in enumerate(reader, start=2):
-            try:
-                yield parse_row(line_no, row)
-            except (ValueError, KeyError, AttributeError, TypeError) as exc:
-                result.skipped += 1
-                logger.warning("Line %d skipped: %s", line_no, exc)
+        line_no = 1
+        try:
+            for line_no, row in enumerate(reader, start=2):
+                try:
+                    yield parse_row(line_no, row)
+                except (
+                    ValueError,
+                    KeyError,
+                    AttributeError,
+                    TypeError,
+                ) as exc:
+                    result.skipped += 1
+                    logger.warning("Line %d skipped: %s", line_no, exc)
+        except UnicodeDecodeError as exc:
+            raise DataFileError(
+                f"Журнал DNS {path}: після рядка {line_no} трапився "
+                "байт не в кодуванні UTF-8"
+            ) from exc
+        except csv.Error as exc:
+            raise DataFileError(
+                f"Журнал DNS {path}: пошкоджений CSV після рядка "
+                f"{line_no}: {exc}"
+            ) from exc
 
 
 def is_blacklisted(domain: str, blacklist: set[str]) -> bool:
@@ -199,34 +272,44 @@ def analyze(
 
 
 def write_csv(findings: list[Finding], path: Path) -> None:
-    """Записати підозрілі запити у CSV (каталог створюється за потреби)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(
-            [
-                "Line",
-                "Timestamp",
-                "ClientIP",
-                "Domain",
-                "QueryType",
-                "Length",
-                "Reasons",
-            ]
-        )
-        for item in findings:
-            rec = item.record
-            writer.writerow(
-                [
-                    rec.line_no,
-                    rec.timestamp.isoformat(),
-                    rec.client_ip,
-                    rec.domain,
-                    rec.query_type,
-                    len(rec.domain),
-                    "; ".join(item.reasons),
-                ]
-            )
+    """Записати підозрілі запити у CSV (каталог створюється за потреби).
+
+    Raises:
+        DataFileError: не вдалося створити каталог або записати файл.
+
+    """
+    header = [
+        "Line",
+        "Timestamp",
+        "ClientIP",
+        "Domain",
+        "QueryType",
+        "Length",
+        "Reasons",
+    ]
+    rows = [
+        [
+            item.record.line_no,
+            item.record.timestamp.isoformat(),
+            item.record.client_ip,
+            item.record.domain,
+            item.record.query_type,
+            len(item.record.domain),
+            "; ".join(item.reasons),
+        ]
+        for item in findings
+    ]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # with закриває файл і тоді, коли запис обірвався з помилкою.
+        with path.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(header)
+            writer.writerows(rows)
+    except OSError as exc:
+        # Сюди потрапляють і помилки відкриття (немає прав, файл
+        # заблоковано Excel), і помилки під час запису (диск заповнено).
+        raise file_error(path, exc, "Звіт") from exc
 
 
 def alert_line(item: Finding) -> str:
@@ -311,14 +394,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    """Запустити аналіз; повернути код завершення (0 — успіх)."""
-    for label, path in (
-        ("DNS log", args.dns_log),
-        ("Blacklist", args.blacklist),
-    ):
-        if not path.is_file():
-            logger.error("%s file not found: %s", label, path)
-            return 2
+    """Запустити аналіз; повернути код завершення.
+
+    Коди: 0 — успіх, 1 — помилка в даних, 2 — помилка роботи з файлом.
+    """
     try:
         blacklist = load_blacklist(args.blacklist)
         logger.info(
@@ -328,7 +407,10 @@ def run(args: argparse.Namespace) -> int:
         )
         logger.info("Parsing DNS log file %s...", display_path(args.dns_log))
         result = analyze(args.dns_log, blacklist, args.min_domain_len)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+    except DataFileError as exc:
+        logger.error("%s", exc)
+        return 2
+    except ValueError as exc:
         logger.error("Cannot analyze log: %s", exc)
         return 1
 
@@ -346,9 +428,9 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         write_csv(result.findings, args.out_csv)
-    except OSError as exc:
-        logger.error("Cannot write report: %s", exc)
-        return 1
+    except DataFileError as exc:
+        logger.error("%s", exc)
+        return 2
     if result.findings:
         logger.warning(
             "%d suspicious DNS queries detected", len(result.findings)
